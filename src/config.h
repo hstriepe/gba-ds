@@ -42,6 +42,12 @@ extern const char* const holdNames[HOLD_COUNT]; /* rewind_button, fast_forward_b
  * pixels, at full detail (the same size), or not used. */
 enum { CL_PIXELATED, CL_FULL, CL_OFF };
 
+#ifdef __APPLE__
+/* the Mac's keyboard keys (Settings › Controls): GBA buttons, then GBA DS's */
+enum { MK_A, MK_B, MK_L, MK_R, MK_START, MK_SELECT, MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_REWIND, MK_FF, MK_BAR, MK_MENU, MK_COUNT };
+extern const char* const macKeyNames[MK_COUNT]; /* (as prefs.cfg's mac_key_<name> says them) */
+#endif
+
 typedef struct Config {
 	char layout[16];   /* auto | span-h | span-v | dual | single */
 	bool swap;         /* map on the first (left/top) screen instead of the second */
@@ -158,6 +164,10 @@ typedef struct Config {
 	bool macKeepAwake;    /* mac_keep_awake: the display doesn't sleep while a game runs (on) */
 	bool macPauseInactive; /* mac_pause_inactive: the game pauses while another app is in front */
 	bool macAudioFilter;  /* mac_audio_filter: GB Player's "Clean up GBA music" (on) */
+	int macVolume;        /* mac_volume: 0-100 (100) */
+	bool macMute;         /* mac_mute */
+	bool macBiosIntro;    /* mac_bios_intro: with the GBA BIOS, a new start shows its boot animation (on) */
+	int macKey[MK_COUNT]; /* mac_key_<name>: the keyboard's key (an SDL scancode) for each of MK_* */
 #endif
 	char updateUrl[256];  /* testing: the release API to ask instead of GitHub's */
 	char rom[512];        /* launch straight into this game (skips the library) */

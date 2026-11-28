@@ -47,6 +47,7 @@
 	<tr><td>Rewind (hold)</td><td><kbd>Tab</kbd></td><td>Fast-forward (hold)</td><td><kbd>Space</kbd></td></tr>
 	<tr><td>Quick bar</td><td><kbd>Q</kbd></td><td></td><td></td></tr>
 </table>
+<p>Change the keys in <b>Settings › Controls</b> (<kbd>⌘,</kbd>): click a key's button, then press the new key.</p>
 <p>Hotkeys: hold <kbd>Esc</kbd> and press <kbd>S</kbd> to save the quick state, <kbd>A</kbd> to load it, <kbd>↑</kbd> to swap the screens, <kbd>↓</kbd> for the LCD shader, <kbd>Z</kbd> or <kbd>Return</kbd> to quit. (They are GBA DS's hotkey button, HOME, with R, L, Up, Down, B and Start; change them in the pause menu.)</p>
 <p>Game controllers work as soon as they're connected: the face buttons by position, the shoulders as L and R, the triggers for rewind and fast-forward, the Home or Guide button for the pause menu.</p>
 
@@ -56,11 +57,30 @@
 	<tr><td>Game</td><td>Pause Menu <kbd>⌘P</kbd></td><td>GBA DS's own menu: save states, cheats, patches, display and sound settings, buttons and hotkeys. Move with the arrow keys, <kbd>X</kbd> to choose, <kbd>Z</kbd> to go back, or click.</td></tr>
 	<tr><td></td><td>Pause <kbd>⇧⌘P</kbd></td><td>Holds the game where it is, without the menu; choose it again to go on.</td></tr>
 	<tr><td></td><td>Quick Save <kbd>⌘S</kbd>, Quick Load <kbd>⌘L</kbd></td><td>The quick state, one per game.</td></tr>
+	<tr><td></td><td>Save State, Load State</td><td>Ten slots (the pause menu's): save with <kbd>⇧⌘1</kbd>–<kbd>⇧⌘9</kbd>, load with <kbd>⌥⌘1</kbd>–<kbd>⌥⌘9</kbd>; slot 0 from the submenu.</td></tr>
+	<tr><td></td><td>Save State to File… <kbd>⇧⌘S</kbd>, Load State from File… <kbd>⌘O</kbd></td><td>A state anywhere you like.</td></tr>
+	<tr><td></td><td>Import Battery Save…, Export Battery Save…, Show Save in Finder</td><td>The cartridge save (<code>.sav</code>). Importing starts the game again with it; the one it replaces is kept beside it as <code>.bak</code>.</td></tr>
+	<tr><td></td><td>Fast Forward <kbd>⇧⌘F</kbd>, Mute <kbd>⌥⌘M</kbd></td><td>Fast forward on until you choose it again (holding <kbd>Space</kbd> also works); the sound off.</td></tr>
+	<tr><td></td><td>Cheats… <kbd>⌥⌘C</kbd></td><td>The cheats found for the game, to switch on and off. They are RetroArch <code>.cht</code> files in the <code>cheats</code> folder of the data folder.</td></tr>
+	<tr><td></td><td>Take Screenshot <kbd>⌘T</kbd></td><td>Both screens, into the screenshots folder.</td></tr>
 	<tr><td></td><td>Restart <kbd>⌘R</kbd></td><td>Starts the game over (the battery save stays).</td></tr>
 	<tr><td></td><td>Show Data Folder</td><td>Opens the folder with the states, settings and screenshots in Finder.</td></tr>
 	<tr><td>View</td><td>Stacked, Side by Side, Swap Screens, LCD Shader, Size, Lock Aspect Ratio, Borderless Window, Full Screen</td><td>See above. LCD Shader (<kbd>⇧⌘G</kbd>) puts a pixel grid over both screens.</td></tr>
+	<tr><td>App menu</td><td>Settings… <kbd>⌘,</kbd></td><td>See Settings below.</td></tr>
 	<tr><td>Help</td><td>Help, Game Manual</td><td>This page; the game's manual, when the app has one.</td></tr>
 </table>
+
+<h2>Settings</h2>
+<p><b>Settings…</b> (<kbd>⌘,</kbd>) in the app menu has the settings of GB App Builder's GB Player, where GBA DS has them, and the pause menu's most used ones; a change counts at once and for every game, as the pause menu's "All games" does.</p>
+<ul>
+	<li><b>General:</b> save where you are when you quit and pick up there; pause while another app is in front; keep the display awake; the folders in Finder.</li>
+	<li><b>Audio:</b> volume, mute, Clean up GBA music, mute while fast-forwarding, sound delay.</li>
+	<li><b>Video:</b> lock aspect ratio, borderless window, how each screen's picture is scaled, the scaling filter (sharp, smooth or an upscaler), shader and its strength, color correction, LCD ghosting (mGBA's interframe blending), overlays, FPS.</li>
+	<li><b>Emulation:</b> the GBA BIOS and its boot animation, fast forward speed, rewind and how far back, frame buffer, match display rate.</li>
+	<li><b>Second Screen:</b> on or off, how often the map is taken, which screen the game is on, the contextual toggle, custom logos.</li>
+	<li><b>Controls:</b> the keyboard's keys, and a controller's A and B, left stick and rumble.</li>
+</ul>
+<p>An app made with a GBA BIOS (GB App Builder adds yours) starts with it, so a new start shows the Game Boy Advance boot animation; Settings › Emulation turns either off.</p>
 
 <h2>Saves</h2>
 <ul>

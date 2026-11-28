@@ -3,11 +3,17 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "macos.h"
+#include "emu.h"
+#include "library.h"
 #include "paths.h"
 #include "ui.h"
 
 #include <SDL.h>
 #include <SDL_syswm.h>
+#if __has_include("../deps/SDL2/src/events/scancodes_darwin.h")
+#include "../deps/SDL2/src/events/scancodes_darwin.h" /* (the Mac key code -> SDL scancode table: Settings › Controls) */
+#define HAVE_DARWIN_TABLE 1
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -91,6 +97,27 @@ void macos_setup(Config* cfg, const char* resDir, char* dataDir, size_t n) {
 		[fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:nil];
 		if (cfg->saveDir[0]) [fm createDirectoryAtPath:@(cfg->saveDir) withIntermediateDirectories:YES attributes:nil error:nil];
 		snprintf(dataDir, n, "%s", data.fileSystemRepresentation);
+		/* a game's app with a GBA BIOS (GB App Builder puts the user's in Resources/BIOS): GBA DS's own
+		   data folder gets a copy (bios/gba_bios.bin, where it looks), and on a first run it is used */
+		NSString* bios = [res stringByAppendingPathComponent:@"BIOS/gba_bios.bin"];
+		if (romFile && [fm fileExistsAtPath:bios]) {
+			NSString* dir = [data stringByAppendingPathComponent:@"bios"];
+			NSString* dest = [dir stringByAppendingPathComponent:@"gba_bios.bin"];
+			BOOL firstRun = ![fm fileExistsAtPath:[data stringByAppendingPathComponent:@"states"]];
+			if (![fm fileExistsAtPath:dest]) {
+				[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+				[fm copyItemAtPath:bios toPath:dest error:nil];
+			}
+			/* (only on a first run: states saved without a BIOS don't load with one) kept in library.cfg, where
+			   Settings › Emulation changes it */
+			if (firstRun) {
+				cfg->gbaBios = true;
+				NSString* states = [data stringByAppendingPathComponent:@"states"];
+				[fm createDirectoryAtPath:states withIntermediateDirectories:YES attributes:nil error:nil];
+				const char* kv[1][2] = { { "gba_bios", "1" } };
+				config_kv_update([states stringByAppendingPathComponent:@"library.cfg"].fileSystemRepresentation, "# written by the game list", 1, kv);
+			}
+		}
 		/* no updates (the app is replaced as a whole) */
 		cfg->updateCheck = false;
 		macos_settle_layout(cfg);
@@ -447,6 +474,22 @@ static void push(int c) {
 	qTail = next;
 }
 
+static char cmdPath[1024];
+static const MacGameHooks* hooks;
+
+const char* macos_command_path(void) {
+	return cmdPath;
+}
+
+void macos_game_hooks(const MacGameHooks* h) {
+	hooks = h;
+}
+
+static void push_path(int c, NSURL* url) {
+	snprintf(cmdPath, sizeof(cmdPath), "%s", url.fileSystemRepresentation);
+	push(c);
+}
+
 int macos_command(void) {
 	if (qHead == qTail) return MC_NONE;
 	int c = queue[qHead];
@@ -458,6 +501,492 @@ void macos_in_game(bool on) {
 	inGame = on;
 	qHead = qTail = 0;
 }
+
+
+/* ------------------------------------------------------------- settings window */
+
+/* a setting of GBA DS's settings table changed here: through the game (as the pause menu's
+   "All games"), or straight into the settings between games */
+static void set_table(const char* key, int value) {
+	if (hooks && hooks->setting) {
+		hooks->setting(key, value);
+		return;
+	}
+	const Setting* st = config_setting(key);
+	if (!st || !mcfg) return;
+	if (st->nChoices) {
+		for (int i = 0; i <= st->nChoices && config_setting_index(mcfg, st) != value; ++i) config_setting_step(mcfg, st, 1);
+	} else {
+		*(int*) ((char*) mcfg + st->off) = value;
+	}
+	char lines[2][2][24];
+	int n = config_setting_lines(mcfg, st, lines);
+	char path[1100];
+	snprintf(path, sizeof(path), "%s/prefs.cfg", mcfg->stateDir);
+	const char* kv[2][2];
+	for (int i = 0; i < n; ++i) kv[i][0] = lines[i][0], kv[i][1] = lines[i][1];
+	config_kv_update(path, "# written by gba-ds's menus; overrides gba-ds.cfg", n, kv);
+}
+
+static NSString* key_name(int sc) {
+	const char* n = SDL_GetScancodeName((SDL_Scancode) sc);
+	return n && n[0] ? @(n) : @"—";
+}
+
+typedef enum { ROW_TABLE, ROW_MAC, ROW_VOLUME, ROW_BIOS, ROW_KEY, ROW_FOLDER, ROW_NOTE } RowKind;
+
+@interface GBADSRow : NSObject
+@property RowKind kind;
+@property (copy) NSString* key;   /* the table's key, or mac_*, or a folder's name */
+@property bool* flag;             /* ROW_MAC */
+@property int index;              /* ROW_KEY: MK_* */
+@property (strong) NSControl* control;
+@end
+@implementation GBADSRow
+@end
+
+@interface GBADSSettings : NSObject <NSWindowDelegate>
+@property (strong) NSWindow* window;
+@property (strong) NSMutableArray<GBADSRow*>* rows;
+@property (strong) id keyMonitor;
+@property (strong) NSButton* capturing;
+@end
+
+@implementation GBADSSettings
+
+- (NSGridView*)grid {
+	NSGridView* g = [NSGridView gridViewWithViews:@[]];
+	g.rowSpacing = 8;
+	g.columnSpacing = 10;
+	return g;
+}
+
+- (void)addRow:(NSGridView*)g label:(NSString*)label control:(NSView*)c {
+	NSTextField* l = [NSTextField labelWithString:label ?: @""];
+	l.alignment = NSTextAlignmentRight;
+	[g addRowWithViews:@[ l, c ]];
+}
+
+- (GBADSRow*)row:(RowKind)kind key:(NSString*)key control:(NSControl*)c {
+	GBADSRow* r = [GBADSRow new];
+	r.kind = kind;
+	r.key = key;
+	r.control = c;
+	c.target = self;
+	c.action = @selector(changed:);
+	c.tag = (NSInteger) self.rows.count;
+	[self.rows addObject:r];
+	return r;
+}
+
+/* a row of GBA DS's settings table: a checkbox for on/off, a pop-up for a list, a slider for a number */
+- (void)table:(NSGridView*)g key:(const char*)key label:(NSString*)label {
+	const Setting* st = config_setting(key);
+	if (!st) return;
+	NSString* title = label ?: @(st->label);
+	bool onOff = st->nChoices == 2 && !strcmp(st->choices[0].value, "0") && !strcmp(st->choices[1].value, "1") && st->field == SF_BOOL;
+	if (onOff && !strcmp(st->choices[1].label, "On")) {
+		NSButton* b = [NSButton checkboxWithTitle:title target:nil action:nil];
+		[self row:ROW_TABLE key:@(key) control:b];
+		[self addRow:g label:@"" control:b];
+	} else if (st->nChoices) {
+		NSPopUpButton* p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+		for (int i = 0; i < st->nChoices; ++i) [p addItemWithTitle:@(st->choices[i].label)];
+		[self row:ROW_TABLE key:@(key) control:p];
+		[self addRow:g label:[title stringByAppendingString:@":"] control:p];
+	} else {
+		NSSlider* sl = [NSSlider sliderWithValue:st->min minValue:st->min maxValue:st->max target:nil action:nil];
+		sl.continuous = NO;
+		[sl.widthAnchor constraintEqualToConstant:200].active = YES;
+		[self row:ROW_TABLE key:@(key) control:sl];
+		[self addRow:g label:[title stringByAppendingString:@":"] control:sl];
+	}
+	if (st->note) {
+		NSTextField* n = [NSTextField wrappingLabelWithString:@(st->note)];
+		n.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+		n.textColor = NSColor.secondaryLabelColor;
+		[n.widthAnchor constraintLessThanOrEqualToConstant:340].active = YES;
+		[self addRow:g label:@"" control:n];
+	}
+}
+
+- (void)mac:(NSGridView*)g flag:(bool*)flag key:(NSString*)key title:(NSString*)title {
+	NSButton* b = [NSButton checkboxWithTitle:title target:nil action:nil];
+	GBADSRow* r = [self row:ROW_MAC key:key control:b];
+	r.flag = flag;
+	[self addRow:g label:@"" control:b];
+}
+
+- (void)note:(NSGridView*)g text:(NSString*)text {
+	NSTextField* n = [NSTextField wrappingLabelWithString:text];
+	n.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+	n.textColor = NSColor.secondaryLabelColor;
+	[n.widthAnchor constraintLessThanOrEqualToConstant:340].active = YES;
+	[self addRow:g label:@"" control:n];
+}
+
+- (void)folder:(NSGridView*)g title:(NSString*)title which:(NSString*)which {
+	NSButton* b = [NSButton buttonWithTitle:@"Show in Finder" target:nil action:nil];
+	[self row:ROW_FOLDER key:which control:b];
+	[self addRow:g label:[title stringByAppendingString:@":"] control:b];
+}
+
+- (NSTabViewItem*)tab:(NSString*)name grid:(NSGridView*)g {
+	[g columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+	NSTabViewItem* t = [NSTabViewItem tabViewItemWithViewController:[NSViewController new]];
+	t.label = name;
+	NSView* v = [NSView new];
+	g.translatesAutoresizingMaskIntoConstraints = NO;
+	[v addSubview:g];
+	[NSLayoutConstraint activateConstraints:@[
+		[g.topAnchor constraintEqualToAnchor:v.topAnchor constant:20],
+		[g.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:20],
+		[g.trailingAnchor constraintLessThanOrEqualToAnchor:v.trailingAnchor constant:-20],
+		[g.bottomAnchor constraintLessThanOrEqualToAnchor:v.bottomAnchor constant:-20],
+	]];
+	t.viewController.view = v;
+	t.viewController.title = @"Settings";
+	NSSize fit = g.fittingSize;
+	t.viewController.preferredContentSize = NSMakeSize(MAX(fit.width + 40, 520), fit.height + 40);
+	return t;
+}
+
+- (instancetype)init {
+	if (!(self = [super init])) return nil;
+	self.rows = [NSMutableArray array];
+	NSTabViewController* tabs = [NSTabViewController new];
+	tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
+
+	NSGridView* g = [self grid];
+	[self table:g key:"save_on_quit" label:@"Save where you are when you quit"];
+	[self table:g key:"auto_load" label:@"Pick up there at the next start"];
+	[self mac:g flag:&mcfg->macPauseInactive key:@"mac_pause_inactive" title:@"Pause when the app is in the background"];
+	[self mac:g flag:&mcfg->macKeepAwake key:@"mac_keep_awake" title:@"Keep the display awake while playing"];
+	[self folder:g title:@"Battery saves" which:@"saves"];
+	[self folder:g title:@"Save states and settings" which:@"states"];
+	[self folder:g title:@"Screenshots" which:@"screenshots"];
+	[self note:g text:@"The battery save is the same file as the game's GB Player app; its folder is set in that app's Settings."];
+	NSTabViewItem* general = [self tab:@"General" grid:g];
+	general.image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+
+	g = [self grid];
+	NSSlider* vol = [NSSlider sliderWithValue:100 minValue:0 maxValue:100 target:nil action:nil];
+	[vol.widthAnchor constraintEqualToConstant:200].active = YES;
+	[self row:ROW_VOLUME key:@"mac_volume" control:vol];
+	[self addRow:g label:@"Volume:" control:vol];
+	[self mac:g flag:&mcfg->macMute key:@"mac_mute" title:@"Mute"];
+	[self mac:g flag:&mcfg->macAudioFilter key:@"mac_audio_filter" title:@"Clean up GBA music"];
+	[self note:g text:@"Takes out the hiss above a game's music mixing rate, tuned to each game (as GB Player does)."];
+	[self table:g key:"ff_mute" label:nil];
+	[self table:g key:"audio_latency" label:nil];
+	NSTabViewItem* audio = [self tab:@"Audio" grid:g];
+	audio.image = [NSImage imageWithSystemSymbolName:@"speaker.wave.2" accessibilityDescription:nil];
+
+	g = [self grid];
+	[self mac:g flag:&mcfg->macLockAspect key:@"mac_lock_aspect" title:@"Lock aspect ratio"];
+	[self mac:g flag:&mcfg->macBorderless key:@"mac_borderless" title:@"Borderless window (floats above other windows)"];
+	[self table:g key:"scale" label:nil];
+	[self table:g key:"map_scale" label:nil];
+	[self table:g key:"smooth" label:nil];
+	[self table:g key:"shader" label:nil];
+	[self table:g key:"lcd_strength" label:nil];
+	[self table:g key:"color_correction" label:nil];
+	[self table:g key:"lcd_ghosting" label:@"LCD ghosting (interframe blending)"];
+	[self table:g key:"overlays" label:nil];
+	[self table:g key:"show_fps" label:nil];
+	NSTabViewItem* video = [self tab:@"Video" grid:g];
+	video.image = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
+
+	g = [self grid];
+	NSButton* bios = [NSButton checkboxWithTitle:@"Use the GBA BIOS" target:nil action:nil];
+	[self row:ROW_BIOS key:@"gba_bios" control:bios];
+	[self addRow:g label:@"" control:bios];
+	[self mac:g flag:&mcfg->macBiosIntro key:@"mac_bios_intro" title:@"Show the BIOS boot animation"];
+	[self note:g text:@"With the BIOS (in the bios folder of the data folder: gba_bios.bin), a new start shows its boot animation. A state saved with the other BIOS setting may not load."];
+	[self table:g key:"fast_forward" label:nil];
+	[self table:g key:"rewind" label:nil];
+	[self table:g key:"rewind_seconds" label:nil];
+	[self table:g key:"frame_buffer" label:nil];
+	[self table:g key:"match_display" label:nil];
+	NSTabViewItem* emulation = [self tab:@"Emulation" grid:g];
+	emulation.image = [NSImage imageWithSystemSymbolName:@"cpu" accessibilityDescription:nil];
+
+	g = [self grid];
+	[self table:g key:"map" label:nil];
+	[self table:g key:"map_interval" label:nil];
+	[self table:g key:"swap" label:nil];
+	[self table:g key:"toggle" label:nil];
+	[self table:g key:"toggle_button" label:nil];
+	[self table:g key:"custom_logos" label:nil];
+	NSTabViewItem* second = [self tab:@"Second Screen" grid:g];
+	second.image = [NSImage imageWithSystemSymbolName:@"rectangle.split.1x2" accessibilityDescription:nil];
+
+	g = [self grid];
+	static NSString* const keyTitles[MK_COUNT] = { @"A", @"B", @"L", @"R", @"Start", @"Select", @"Up", @"Down", @"Left", @"Right",
+		@"Rewind (hold)", @"Fast-forward (hold)", @"Quick bar", @"Pause menu" };
+	for (int i = 0; i < MK_COUNT; ++i) {
+		NSButton* b = [NSButton buttonWithTitle:@"" target:nil action:nil];
+		[b.widthAnchor constraintEqualToConstant:140].active = YES;
+		GBADSRow* r = [self row:ROW_KEY key:@(macKeyNames[i]) control:b];
+		r.index = i;
+		[self addRow:g label:[keyTitles[i] stringByAppendingString:@":"] control:b];
+	}
+	NSButton* reset = [NSButton buttonWithTitle:@"Restore Default Keys" target:self action:@selector(defaultKeys:)];
+	[self addRow:g label:@"" control:reset];
+	[self note:g text:@"Click a key's button, then press the key. Right Shift is also Select, F1 also the pause menu."];
+	[self table:g key:"ab_swap" label:@"Controller A and B"];
+	[self table:g key:"left_stick_dpad" label:nil];
+	[self table:g key:"rumble_strength" label:nil];
+	[self note:g text:@"A controller's buttons are mapped in the pause menu: Controls › Map Buttons."];
+	NSTabViewItem* controls = [self tab:@"Controls" grid:g];
+	controls.image = [NSImage imageWithSystemSymbolName:@"gamecontroller" accessibilityDescription:nil];
+
+	for (NSTabViewItem* t in @[ general, audio, video, emulation, second, controls ]) [tabs addTabViewItem:t];
+	self.window = [NSWindow windowWithContentViewController:tabs];
+	self.window.title = @"Settings";
+	self.window.styleMask &= ~(NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable);
+	self.window.delegate = self;
+	self.window.releasedWhenClosed = NO;
+	[self refresh];
+	return self;
+}
+
+/* every control from the settings as they are now */
+- (void)refresh {
+	if (!mcfg) return;
+	for (GBADSRow* r in self.rows) {
+		switch (r.kind) {
+		case ROW_TABLE: {
+			const Setting* st = config_setting(r.key.UTF8String);
+			if (!st) break;
+			if ([r.control isKindOfClass:NSPopUpButton.class]) {
+				int i = config_setting_index(mcfg, st);
+				[(NSPopUpButton*) r.control selectItemAtIndex:i < 0 ? 0 : i];
+			} else if ([r.control isKindOfClass:NSSlider.class]) {
+				r.control.intValue = *(const int*) ((const char*) mcfg + st->off);
+			} else {
+				((NSButton*) r.control).state = config_setting_index(mcfg, st) == 1 ? NSControlStateValueOn : NSControlStateValueOff;
+			}
+			break;
+		}
+		case ROW_MAC: ((NSButton*) r.control).state = *r.flag ? NSControlStateValueOn : NSControlStateValueOff; break;
+		case ROW_VOLUME: r.control.intValue = mcfg->macVolume; break;
+		case ROW_BIOS: ((NSButton*) r.control).state = mcfg->gbaBios ? NSControlStateValueOn : NSControlStateValueOff; break;
+		case ROW_KEY:
+			if (r.control != self.capturing) ((NSButton*) r.control).title = key_name(mcfg->macKey[r.index]);
+			break;
+		default: break;
+		}
+	}
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)n {
+	[self refresh];
+}
+
+- (void)windowWillClose:(NSNotification*)n {
+	[self stopCapture];
+}
+
+- (void)changed:(NSControl*)c {
+	if (!mcfg || c.tag < 0 || c.tag >= (NSInteger) self.rows.count) return;
+	GBADSRow* r = self.rows[(NSUInteger) c.tag];
+	switch (r.kind) {
+	case ROW_TABLE:
+		if ([c isKindOfClass:NSPopUpButton.class]) set_table(r.key.UTF8String, (int) ((NSPopUpButton*) c).indexOfSelectedItem);
+		else if ([c isKindOfClass:NSSlider.class]) set_table(r.key.UTF8String, c.intValue);
+		else set_table(r.key.UTF8String, ((NSButton*) c).state == NSControlStateValueOn ? 1 : 0);
+		break;
+	case ROW_MAC:
+		*r.flag = ((NSButton*) c).state == NSControlStateValueOn;
+		macos_pref_save(r.key.UTF8String, *r.flag ? "1" : "0");
+		break;
+	case ROW_VOLUME: {
+		mcfg->macVolume = c.intValue;
+		char v[8];
+		snprintf(v, sizeof(v), "%d", mcfg->macVolume);
+		macos_pref_save("mac_volume", v);
+		break;
+	}
+	case ROW_BIOS: {
+		bool on = ((NSButton*) c).state == NSControlStateValueOn;
+		char file[1100];
+		snprintf(file, sizeof(file), "%s/bios/gba_bios.bin", mcfg->assetDir);
+		if (on && emu_bios_check(file) != BIOS_FILE_OK) {
+			NSAlert* a = [NSAlert new];
+			a.messageText = @"No GBA BIOS";
+			a.informativeText = [NSString stringWithFormat:@"Put a GBA BIOS named gba_bios.bin in %@, then turn this on.", [@(file) stringByDeletingLastPathComponent]];
+			[a beginSheetModalForWindow:self.window completionHandler:nil];
+			((NSButton*) c).state = NSControlStateValueOff;
+			break;
+		}
+		mcfg->gbaBios = on;
+		library_bios_apply(mcfg);
+		char path[1100];
+		snprintf(path, sizeof(path), "%s/library.cfg", mcfg->stateDir);
+		const char* kv[1][2] = { { "gba_bios", on ? "1" : "0" } };
+		config_kv_update(path, "# written by the game list", 1, kv);
+		NSAlert* a = [NSAlert new];
+		a.messageText = on ? @"The GBA BIOS is used from the next start" : @"The built-in BIOS is used from the next start";
+		a.informativeText = @"Game › Restart starts the game again with it now.";
+		[a beginSheetModalForWindow:self.window completionHandler:nil];
+		break;
+	}
+	case ROW_KEY: [self startCapture:(NSButton*) c row:r]; break;
+	case ROW_FOLDER: {
+		NSString* dir = [r.key isEqualToString:@"saves"] ? @(mcfg->saveDir)
+		              : [r.key isEqualToString:@"screenshots"] ? @(mcfg->screenshotDir) : @(mcfg->stateDir);
+		[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+		[NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
+		break;
+	}
+	default: break;
+	}
+	[self refresh];
+}
+
+- (void)stopCapture {
+	if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
+	self.keyMonitor = nil;
+	self.capturing = nil;
+}
+
+/* the next key pressed is the button's */
+- (void)startCapture:(NSButton*)b row:(GBADSRow*)r {
+	[self stopCapture];
+	self.capturing = b;
+	b.title = @"Press a key…";
+	__weak GBADSSettings* weakSelf = self;
+	int index = r.index;
+	self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent*(NSEvent* e) {
+		GBADSSettings* me = weakSelf;
+		if (!me || e.window != me.window) return e;
+		int sc = 0;
+#ifdef HAVE_DARWIN_TABLE
+		if (e.keyCode < SDL_arraysize(darwin_scancode_table)) sc = (int) darwin_scancode_table[e.keyCode];
+#endif
+		if (sc > 0) {
+			mcfg->macKey[index] = sc;
+			char key[32], v[8];
+			snprintf(key, sizeof(key), "mac_key_%s", macKeyNames[index]);
+			snprintf(v, sizeof(v), "%d", sc);
+			macos_pref_save(key, v);
+		}
+		[me stopCapture];
+		[me refresh];
+		return nil;
+	}];
+}
+
+- (void)defaultKeys:(id)sender {
+	Config d;
+	config_defaults(&d);
+	for (int i = 0; i < MK_COUNT; ++i) {
+		mcfg->macKey[i] = d.macKey[i];
+		char key[32], v[8];
+		snprintf(key, sizeof(key), "mac_key_%s", macKeyNames[i]);
+		snprintf(v, sizeof(v), "%d", d.macKey[i]);
+		macos_pref_save(key, v);
+	}
+	[self refresh];
+}
+@end
+
+static GBADSSettings* settingsWindow;
+
+/* ------------------------------------------------------------- cheats window */
+
+/* (a scroll view's content from the top) */
+@interface GBADSFlipped : NSView
+@end
+@implementation GBADSFlipped
+- (BOOL)isFlipped {
+	return YES;
+}
+@end
+
+@interface GBADSCheats : NSObject <NSWindowDelegate>
+@property (strong) NSWindow* window;
+@property (strong) NSStackView* list;
+@end
+
+@implementation GBADSCheats
+- (instancetype)init {
+	if (!(self = [super init])) return nil;
+	self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 460)
+	                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+	                                            backing:NSBackingStoreBuffered defer:NO];
+	self.window.title = @"Cheats";
+	self.window.releasedWhenClosed = NO;
+	self.window.delegate = self;
+	self.list = [NSStackView stackViewWithViews:@[]];
+	self.list.orientation = NSUserInterfaceLayoutOrientationVertical;
+	self.list.alignment = NSLayoutAttributeLeading;
+	self.list.spacing = 6;
+	self.list.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
+	NSScrollView* scroll = [NSScrollView new];
+	scroll.hasVerticalScroller = YES;
+	scroll.drawsBackground = NO;
+	NSClipView* clip = scroll.contentView;
+	GBADSFlipped* doc = [GBADSFlipped new];
+	doc.translatesAutoresizingMaskIntoConstraints = NO;
+	self.list.translatesAutoresizingMaskIntoConstraints = NO;
+	[doc addSubview:self.list];
+	scroll.documentView = doc;
+	[NSLayoutConstraint activateConstraints:@[
+		[doc.topAnchor constraintEqualToAnchor:clip.topAnchor],
+		[doc.leadingAnchor constraintEqualToAnchor:clip.leadingAnchor],
+		[doc.trailingAnchor constraintEqualToAnchor:clip.trailingAnchor],
+		[doc.widthAnchor constraintEqualToAnchor:clip.widthAnchor],
+		[self.list.topAnchor constraintEqualToAnchor:doc.topAnchor],
+		[self.list.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor],
+		[self.list.trailingAnchor constraintLessThanOrEqualToAnchor:doc.trailingAnchor],
+		[self.list.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
+	]];
+	NSButton* folder = [NSButton buttonWithTitle:@"Show Cheats Folder" target:self action:@selector(folder:)];
+	NSTextField* note = [NSTextField wrappingLabelWithString:@"Cheats are RetroArch .cht files, found by the game's name: in the cheats folder of the data folder."];
+	note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+	note.textColor = NSColor.secondaryLabelColor;
+	NSStackView* bottom = [NSStackView stackViewWithViews:@[ note, folder ]];
+	bottom.edgeInsets = NSEdgeInsetsMake(8, 14, 12, 14);
+	NSStackView* all = [NSStackView stackViewWithViews:@[ scroll, bottom ]];
+	all.orientation = NSUserInterfaceLayoutOrientationVertical;
+	all.spacing = 0;
+	[scroll.heightAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
+	self.window.contentView = all;
+	return self;
+}
+
+- (void)reload {
+	for (NSView* v in self.list.arrangedSubviews.copy) [v removeFromSuperview];
+	int n = hooks && hooks->cheatCount ? hooks->cheatCount() : 0;
+	if (!n) [self.list addArrangedSubview:[NSTextField labelWithString:@"No cheats found for this game."]];
+	for (int i = 0; i < n; ++i) {
+		NSButton* b = [NSButton checkboxWithTitle:@(hooks->cheatDesc(i)) target:self action:@selector(toggle:)];
+		b.tag = i;
+		b.state = hooks->cheatOn(i) ? NSControlStateValueOn : NSControlStateValueOff;
+		[self.list addArrangedSubview:b];
+	}
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)n {
+	[self reload];
+}
+
+- (void)toggle:(NSButton*)b {
+	if (hooks && hooks->cheatToggle) hooks->cheatToggle((int) b.tag);
+	b.state = hooks && hooks->cheatOn((int) b.tag) ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)folder:(id)sender {
+	if (!mcfg) return;
+	NSString* dir = [@(mcfg->assetDir) stringByAppendingPathComponent:@"cheats"];
+	[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+	[NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
+}
+@end
+
+static GBADSCheats* cheatsWindow;
 
 /* ------------------------------------------------------------- menu bar */
 
@@ -473,6 +1002,68 @@ static NSString* app_name(void) {
 @implementation GBADSMenu
 - (void)command:(NSMenuItem*)item {
 	push((int) item.tag);
+}
+
+- (void)settings:(id)sender {
+	if (!settingsWindow) settingsWindow = [GBADSSettings new];
+	[settingsWindow refresh];
+	[settingsWindow.window center];
+	[settingsWindow.window makeKeyAndOrderFront:nil];
+}
+
+- (void)cheats:(id)sender {
+	if (!cheatsWindow) {
+		cheatsWindow = [GBADSCheats new];
+		[cheatsWindow.window center];
+	}
+	[cheatsWindow reload];
+	[cheatsWindow.window makeKeyAndOrderFront:nil];
+}
+
+- (void)toggleMute:(id)sender {
+	if (!mcfg) return;
+	mcfg->macMute = !mcfg->macMute;
+	macos_pref_save("mac_mute", mcfg->macMute ? "1" : "0");
+}
+
+- (void)saveStateFile:(id)sender {
+	NSSavePanel* p = [NSSavePanel savePanel];
+	p.nameFieldStringValue = [app_name() stringByAppendingPathExtension:@"ss0"];
+	if ([p runModal] == NSModalResponseOK && p.URL) push_path(MC_STATE_SAVE_FILE, p.URL);
+}
+
+- (void)loadStateFile:(id)sender {
+	NSOpenPanel* p = [NSOpenPanel openPanel];
+	if ([p runModal] == NSModalResponseOK && p.URL) push_path(MC_STATE_LOAD_FILE, p.URL);
+}
+
+- (void)importSave:(id)sender {
+	NSOpenPanel* p = [NSOpenPanel openPanel];
+	p.message = @"Choose a battery save (.sav, .srm). The game starts again with it; the one it replaces is kept beside it as .bak.";
+	if ([p runModal] == NSModalResponseOK && p.URL) push_path(MC_SAVE_IMPORT, p.URL);
+}
+
+- (void)exportSave:(id)sender {
+	const char* sav = hooks && hooks->savePath ? hooks->savePath() : NULL;
+	if (!sav || ![NSFileManager.defaultManager fileExistsAtPath:@(sav)]) {
+		NSAlert* a = [NSAlert new];
+		a.messageText = @"No battery save yet";
+		a.informativeText = @"The game hasn't saved to its cartridge yet.";
+		[a runModal];
+		return;
+	}
+	NSSavePanel* p = [NSSavePanel savePanel];
+	p.nameFieldStringValue = @(sav).lastPathComponent;
+	if ([p runModal] == NSModalResponseOK && p.URL) {
+		[NSFileManager.defaultManager removeItemAtURL:p.URL error:nil];
+		[NSFileManager.defaultManager copyItemAtURL:[NSURL fileURLWithPath:@(sav)] toURL:p.URL error:nil];
+	}
+}
+
+- (void)showSave:(id)sender {
+	const char* sav = hooks && hooks->savePath ? hooks->savePath() : NULL;
+	if (sav && [NSFileManager.defaultManager fileExistsAtPath:@(sav)]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:@(sav)] ]];
+	else if (mcfg) [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:@(mcfg->saveDir) isDirectory:YES]];
 }
 
 - (void)togglePause:(id)sender {
@@ -535,6 +1126,14 @@ static NSString* app_name(void) {
 		NSString* pdf = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Game/Manual.pdf"];
 		return [NSFileManager.defaultManager fileExistsAtPath:pdf];
 	}
+	if (item.action == @selector(toggleMute:)) {
+		item.state = mcfg && mcfg->macMute ? NSControlStateValueOn : NSControlStateValueOff;
+		return YES;
+	}
+	if (item.action == @selector(cheats:) || item.action == @selector(saveStateFile:) || item.action == @selector(loadStateFile:) ||
+	    item.action == @selector(importSave:) || item.action == @selector(exportSave:) || item.action == @selector(showSave:)) {
+		return inGame && hooks;
+	}
 	if (item.action == @selector(togglePause:)) {
 		item.state = manualPause ? NSControlStateValueOn : NSControlStateValueOff;
 		return inGame;
@@ -590,6 +1189,8 @@ void macos_menu_install(Config* cfg) {
 		NSMenu* app = submenu(bar, name);
 		add(app, [NSString stringWithFormat:@"About %@", name], @selector(about:), nil, 0, 0);
 		[app addItem:NSMenuItem.separatorItem];
+		add(app, @"Settings…", @selector(settings:), @",", cmd, 0);
+		[app addItem:NSMenuItem.separatorItem];
 		NSMenuItem* services = add(app, @"Services", nil, nil, 0, 0);
 		services.submenu = [[NSMenu alloc] initWithTitle:@"Services"];
 		NSApp.servicesMenu = services.submenu;
@@ -606,6 +1207,26 @@ void macos_menu_install(Config* cfg) {
 		[game addItem:NSMenuItem.separatorItem];
 		add(game, @"Quick Save", @selector(command:), @"s", cmd, MC_QUICK_SAVE);
 		add(game, @"Quick Load", @selector(command:), @"l", cmd, MC_QUICK_LOAD);
+		NSMenuItem* saveTo = add(game, @"Save State", nil, nil, 0, 0);
+		NSMenuItem* loadFrom = add(game, @"Load State", nil, nil, 0, 0);
+		saveTo.submenu = [[NSMenu alloc] initWithTitle:@"Save State"];
+		loadFrom.submenu = [[NSMenu alloc] initWithTitle:@"Load State"];
+		for (int i = 0; i < 10; ++i) {
+			NSString* k = [NSString stringWithFormat:@"%d", i];
+			add(saveTo.submenu, [NSString stringWithFormat:@"Slot %d", i], @selector(command:), i ? k : nil, cmd | NSEventModifierFlagShift, MC_SLOT_SAVE + i);
+			add(loadFrom.submenu, [NSString stringWithFormat:@"Slot %d", i], @selector(command:), i ? k : nil, cmd | NSEventModifierFlagOption, MC_SLOT_LOAD + i);
+		}
+		add(game, @"Save State to File…", @selector(saveStateFile:), @"s", cmd | NSEventModifierFlagShift, 0);
+		add(game, @"Load State from File…", @selector(loadStateFile:), @"o", cmd, 0);
+		[game addItem:NSMenuItem.separatorItem];
+		add(game, @"Import Battery Save…", @selector(importSave:), nil, 0, 0);
+		add(game, @"Export Battery Save…", @selector(exportSave:), nil, 0, 0);
+		add(game, @"Show Save in Finder", @selector(showSave:), nil, 0, 0);
+		[game addItem:NSMenuItem.separatorItem];
+		add(game, @"Fast Forward", @selector(command:), @"f", cmd | NSEventModifierFlagShift, MC_FF_TOGGLE);
+		add(game, @"Mute", @selector(toggleMute:), @"m", cmd | NSEventModifierFlagOption, 0);
+		add(game, @"Cheats…", @selector(cheats:), @"c", cmd | NSEventModifierFlagOption, 0);
+		add(game, @"Take Screenshot", @selector(command:), @"t", cmd, MC_SCREENSHOT);
 		[game addItem:NSMenuItem.separatorItem];
 		add(game, @"Restart", @selector(command:), @"r", cmd, MC_RESET);
 		[game addItem:NSMenuItem.separatorItem];

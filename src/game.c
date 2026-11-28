@@ -6284,9 +6284,81 @@ static void mac_layout(const char* layout) {
 	config_kv_update(prefs, "# written by gba-ds's menus; overrides gba-ds.cfg", 1, kv);
 }
 
+/* (File › Import Battery Save) */
+static bool copy_file(const char* from, const char* to) {
+	FILE* in = fopen(from, "rb");
+	if (!in) return false;
+	FILE* out = fopen(to, "wb");
+	bool ok = out != NULL;
+	char buf[65536];
+	size_t n;
+	while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+	fclose(in);
+	if (out && fclose(out) != 0) ok = false;
+	return ok;
+}
+
+/* The Settings window's change to a setting, for all games (as the pause menu's "All games") */
+static void mac_setting(const char* key, int value) {
+	const Setting* st = config_setting(key);
+	if (!st) return;
+	if (st->nChoices) {
+		for (int i = 0; i <= st->nChoices && config_setting_index(&uniCfg, st) != value; ++i) config_setting_step(&uniCfg, st, 1);
+		if (config_setting_index(&uniCfg, st) != value) return;
+	} else {
+		*(int*) ((char*) &uniCfg + st->off) = SDL_clamp(value, st->min, st->max);
+	}
+	char path[1100];
+	prefs_file(path, sizeof(path));
+	write_setting(path, prefsHeader, &uniCfg, st);
+	if (game_has(st)) {
+		ui_osd("%s: this game keeps its own value (pause menu)", st->label);
+	} else {
+		config_setting_copy(cfg, &uniCfg, st);
+		setting_applied(st);
+	}
+	fprintf(stderr, "setting: %s (Settings window, all games)\n", key);
+}
+static int mac_cheat_count(void) { return cheats.n; }
+static const char* mac_cheat_desc(int i) { return i >= 0 && i < cheats.n ? cheats.items[i].desc : ""; }
+static bool mac_cheat_on(int i) { return i >= 0 && i < cheats.n && cheats.items[i].on; }
+static void mac_cheat_toggle(int i) {
+	if (i < 0 || i >= cheats.n || ra_hardcore()) return;
+	cheats.items[i].on = !cheats.items[i].on;
+	cheats_sync();
+	cheats_save(&cheats);
+}
+static const char* mac_save_path(void) { return gp.sav; }
+static const MacGameHooks macHooks = { mac_setting, mac_cheat_count, mac_cheat_desc, mac_cheat_on, mac_cheat_toggle, mac_save_path };
+
+/* With the GBA BIOS and mac_bios_intro, a new start shows the BIOS's boot animation (mGBA starts past it otherwise) */
+static void mac_bios_intro(void) {
+	if (!cfg->macBiosIntro || !emu_bios_path[0] || emu_is_gb(&emu) || emu_bios_check(emu_bios_path) != BIOS_FILE_OK) return;
+	emu_set_skip_bios(&emu, false);
+	emu_reset(&emu);
+}
+
 /* A command from the menu bar (macos.m): as the hotkeys and the pause menu do it */
 static void mac_command(int mc) {
+	if (mc >= MC_SLOT_SAVE && mc < MC_SLOT_SAVE + 10) {
+		int n = mc - MC_SLOT_SAVE;
+		ui_osd(state_save(gp.slot[n]) ? "State %d saved." : "Save failed.", n);
+		return;
+	}
+	if (mc >= MC_SLOT_LOAD && mc < MC_SLOT_LOAD + 10) {
+		int n = mc - MC_SLOT_LOAD;
+		if (!file_exists(gp.slot[n])) ui_osd("Slot %d is empty.", n);
+		else if (state_load(gp.slot[n])) { ui_osd("State %d loaded.", n); second_new_subject(); }
+		else ui_osd("Load failed.");
+		return;
+	}
 	switch (mc) {
+	case MC_SCREENSHOT: shotPending = true; break;
+	case MC_STATE_SAVE_FILE: ui_osd(state_save(macos_command_path()) ? "State saved." : "Save failed."); break;
+	case MC_STATE_LOAD_FILE:
+		if (state_load(macos_command_path())) { ui_osd("State loaded."); second_new_subject(); }
+		else ui_osd("Load failed.");
+		break;
 	case MC_MENU:
 		if (menuOpen) menuOpen = false;
 		else open_menu();
@@ -6298,6 +6370,7 @@ static void mac_command(int mc) {
 		else ui_osd("Load failed.");
 		break;
 	case MC_RESET:
+		if (emu_skip_bios(&emu)) mac_bios_intro(); /* (the boot animation again; restart_game resets once more) */
 		restart_game();
 		menuOpen = false;
 		ui_osd("Game restarted");
@@ -6428,6 +6501,9 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 	patchesOpen = false;
 	ovl_close_all();
 	ui_on_background(on_background);
+#ifdef __APPLE__
+	macos_game_hooks(&macHooks);
+#endif
 	ui_on_foreground(on_foreground);
 
 	second_game_start(); /* (second.c: the frame count and the map's animation start again) */
@@ -6555,6 +6631,9 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 		}
 	} else {
 		ui_osd("Tap the screen or press HOME for the menu");
+#ifdef __APPLE__
+		mac_bios_intro();
+#endif
 	}
 	if (cfg->barPinned) barOpen = true, barSince = SDL_GetTicks(); /* (pinned: up from the start) */
 	rewind_setup();
@@ -7119,7 +7198,27 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 			}
 		}
 #ifdef __APPLE__
-		for (int mc; (mc = macos_command()) != MC_NONE;) mac_command(mc);
+		for (int mc; (mc = macos_command()) != MC_NONE;) {
+			if (mc == MC_FF_TOGGLE) {
+				if (canFF) ffOn = !ffOn, rewindOn = false;
+				ui_osd(ffOn ? "Fast forward on" : "Fast forward off");
+			} else if (mc == MC_SAVE_IMPORT) {
+				/* the battery save replaced (the old one kept as .bak), and the game from the top with it */
+				char bak[1100];
+				snprintf(bak, sizeof(bak), "%s.bak", gp.sav);
+				rename(gp.sav, bak);
+				if (copy_file(macos_command_path(), gp.sav)) {
+					fprintf(stderr, "battery save imported from %s\n", macos_command_path());
+					patchReloadNext = true; /* (no resume point: it has the old save in it) */
+					exitTo = GAME_RELOAD, done = true;
+				} else {
+					rename(bak, gp.sav);
+					ui_osd("Import failed.");
+				}
+			} else {
+				mac_command(mc);
+			}
+		}
 #endif
 		if (btn_released(B_HOME) && !(modBtn == B_HOME && comboUsed)) {
 			if (menuOpen) menuOpen = false;
@@ -7744,6 +7843,9 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 	keeper_stop();
 	ahead_stop(); /* before anything else touches the core */
 	ui_on_background(NULL);
+#ifdef __APPLE__
+	macos_game_hooks(NULL);
+#endif
 	ui_on_foreground(NULL);
 	ui_sync_view(-1);
 	ui_shader_setting(); /* (the game list: Display > Shader again, not a Game Boy game's own pattern) */

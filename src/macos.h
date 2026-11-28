@@ -88,7 +88,30 @@ enum {
 	MC_SWAP,
 	MC_SHADER,
 	MC_SIZE_2, MC_SIZE_3, MC_SIZE_4, MC_SIZE_5,
+	MC_SCREENSHOT,
+	MC_FF_TOGGLE,     /* fast forward on or off (as the hotkey) */
+	MC_STATE_SAVE_FILE, MC_STATE_LOAD_FILE, /* to or from macos_command_path() */
+	MC_SAVE_IMPORT,   /* the battery save from macos_command_path(): the game starts again with it */
+	MC_SLOT_SAVE = 100, /* + slot 0-9 */
+	MC_SLOT_LOAD = 110, /* + slot 0-9 */
 };
+/* the file a MC_*_FILE or MC_SAVE_IMPORT command is for */
+const char* macos_command_path(void);
+
+/* What the Settings and Cheats windows ask of the game that runs (game.c
+ * sets them for its length; NULL between games) */
+typedef struct {
+	/* a setting of the settings table (config_setting) for all games: its
+	 * choice's index, or a number for one without choices; written to
+	 * prefs.cfg and put to use as the pause menu does it */
+	void (*setting)(const char* key, int value);
+	int (*cheatCount)(void);
+	const char* (*cheatDesc)(int i);
+	bool (*cheatOn)(int i);
+	void (*cheatToggle)(int i);
+	const char* (*savePath)(void); /* the battery save */
+} MacGameHooks;
+void macos_game_hooks(const MacGameHooks* hooks);
 /* The next command from the menu bar, MC_NONE when there's none. */
 int macos_command(void);
 /* the game a menu command applies to is running (or not: the game list) */

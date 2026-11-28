@@ -102,6 +102,8 @@ bool emu_rom_header(const char* path, uint8_t* out, size_t n);
 bool emu_is_gb(const Emu* e);
 #ifdef __APPLE__
 unsigned emu_gba_mix_rate(Emu* e); /* (macOS: the DirectSound mix rate, for the music filter) */
+void emu_set_skip_bios(Emu* e, bool skip); /* (macOS: the BIOS's boot animation on the next reset) */
+bool emu_skip_bios(const Emu* e);
 #endif
 int emu_gb_kind(const Emu* e); /* Emu.gbKind */
 bool emu_gb_sgb(const Emu* e);  /* Emu.gbSgb */

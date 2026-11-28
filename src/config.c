@@ -59,6 +59,13 @@ void config_defaults(Config* c) {
 	c->macLockAspect = true;
 	c->macKeepAwake = true;
 	c->macAudioFilter = true;
+	c->macVolume = 100;
+	c->macBiosIntro = true;
+	{
+		/* SDL scancodes: X Z A S Return Delete, the arrows, Tab Space Q Esc (as GB Player's keys) */
+		static const int keys[MK_COUNT] = { 27, 29, 4, 22, 40, 42, 82, 81, 80, 79, 43, 44, 20, 41 };
+		memcpy(c->macKey, keys, sizeof(keys));
+	}
 #else
 	c->overlayMode = OVM_GENERATED;
 #endif
@@ -103,6 +110,10 @@ void config_defaults(Config* c) {
 	c->languageAsked = true;
 }
 
+#ifdef __APPLE__
+const char* const macKeyNames[MK_COUNT] = { "a", "b", "l", "r", "start", "select", "up", "down", "left", "right", "rewind", "fast_forward", "quick_bar", "menu" };
+#endif
+
 static bool parse_bool(const char* v) {
 	return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on");
 }
@@ -130,6 +141,17 @@ static bool set_option(Config* c, const char* key, const char* val) {
 	BOOL("mac_keep_awake", macKeepAwake)
 	BOOL("mac_pause_inactive", macPauseInactive)
 	BOOL("mac_audio_filter", macAudioFilter)
+	INT("mac_volume", macVolume)
+	BOOL("mac_mute", macMute)
+	BOOL("mac_bios_intro", macBiosIntro)
+	if (!strncmp(key, "mac_key_", 8)) {
+		for (int i = 0; i < MK_COUNT; ++i) {
+			if (!strcmp(key + 8, macKeyNames[i])) {
+				c->macKey[i] = atoi(val);
+				return true;
+			}
+		}
+	}
 #endif
 	BOOL("swap", swap)
 	STR("scale", scale)

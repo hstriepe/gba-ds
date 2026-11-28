@@ -1374,7 +1374,11 @@ static void evdev_volume_poll(void) {
 static void evdev_touch_poll(void) {}
 static void evdev_volume_poll(void) {}
 static void volume_key(bool up) { (void) up; }
+#ifdef __APPLE__
+int ui_volume(void) { return cfg->macMute ? 0 : SDL_clamp(cfg->macVolume, 0, 100); } /* (Settings › Audio) */
+#else
 int ui_volume(void) { return 100; }
+#endif
 static void volume_button(int button) { (void) button; }
 static const int evVolFd = -1;
 #endif
@@ -1577,7 +1581,15 @@ void ui_read_buttons(void) {
 	/* (with Command held, the keys are the menu bar's) */
 	static const Uint8 none[SDL_NUM_SCANCODES];
 	if (SDL_GetModState() & KMOD_GUI) k = none;
-#endif
+	/* the keys chosen in Settings › Controls (mac_key_*; GB Player's by default) */
+	static const int macBtn[MK_COUNT] = { B_A, B_B, B_L, B_R, B_START, B_SELECT, B_UP, B_DOWN, B_LEFT, B_RIGHT, B_L2, B_R2, B_L3, B_HOME };
+	for (int i = 0; i < MK_COUNT; ++i) {
+		int sc = cfg->macKey[i];
+		if (sc > 0 && sc < SDL_NUM_SCANCODES && k[sc]) btnNow[macBtn[i]] = true;
+	}
+	if (k[SDL_SCANCODE_RSHIFT]) btnNow[B_SELECT] = true; /* (as before: right Shift, F1 too) */
+	if (k[SDL_SCANCODE_F1]) btnNow[B_HOME] = true;
+#else
 	if (k[SDL_SCANCODE_X]) btnNow[B_A] = true;
 	if (k[SDL_SCANCODE_Z]) btnNow[B_B] = true;
 	if (k[SDL_SCANCODE_A]) btnNow[B_L] = true;
@@ -1595,6 +1607,7 @@ void ui_read_buttons(void) {
 	    k[SDL_SCANCODE_MENU] || k[SDL_SCANCODE_APPLICATION]) {
 		btnNow[B_HOME] = true;
 	}
+#endif
 #ifdef __ANDROID__
 	if (k[SDL_SCANCODE_AC_BACK]) btnNow[B_HOME] = true; /* Android keeps HOME; BACK stands in */
 #endif

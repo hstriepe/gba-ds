@@ -1415,6 +1415,14 @@ unsigned emu_audio_rate(Emu* e) {
 }
 
 #ifdef __APPLE__
+/* Whether the next reset starts past the BIOS's boot animation (mGBA's skipBios) */
+void emu_set_skip_bios(Emu* e, bool skip) {
+	if (e->core) e->core->opts.skipBios = skip;
+}
+bool emu_skip_bios(const Emu* e) {
+	return e->core && e->core->opts.skipBios;
+}
+
 /* The rate a GBA game feeds DirectSound FIFO A: the overflow rate of its
  * timer (0 or 1), as GB App Builder's GB Player reads it for its music
  * filter (macos.m). 0 for a GB game, or when not plausible (4-48 kHz), as
